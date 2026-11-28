@@ -1,9 +1,10 @@
-#include <WiFi.h>
+#define TINY_GSM_MODEM_SIM800
+#define TINY_GSM_RX_BUFFER 1024
+#include <TinyGsmClient.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <TinyGPS++.h>
 #include <Preferences.h>
-#include <WiFiClientSecure.h>
 #include <math.h>
 #include "gk_types.h"
 
@@ -22,17 +23,15 @@ void aplicarLimites();
 bool limitesValidos(double n,double s,double o,double l);
 void aplicarComando(const char* json);
 void tarefaRede(void*);
-void tarefaGSM(void*);
 //https://restreio-60ka41f0a-wscode.vercel.app/
 // ============================================================
 // PROTOTIPOS
 // ============================================================
 
-void conectarWiFi();
+void conectarGPRS();
 void conectarMQTT();
-
 void inicializacaoGSM();
-void atualizarSerialGSM(unsigned long tempo);
+void processarFilaSMS();
 bool enviarSMS(const String& mensagem);
 
 void inicializarGPS();
@@ -65,7 +64,7 @@ void IRAM_ATTR interrupcaoSOS();
 
 
 // ============================================================
-// WIFI
+// CONFIGURACAO GPRS
 // ============================================================
 
 #include "config_local.h"
@@ -116,6 +115,7 @@ const char* OBJETO_NOME =
 #define GSM_TX 17
 
 HardwareSerial sim(2);
+TinyGsm modem(sim);
 
 
 // ============================================================
@@ -159,21 +159,14 @@ TinyGPSPlus gps;
 
 
 // ============================================================
-// WIFI / MQTT
-// ============================================================
+// GPRS / MQTT
 
-#if GK_MQTT_TLS
-WiFiClientSecure espClient;
-#else
-WiFiClient espClient;
-#endif
-
-PubSubClient mqttClient(
-  espClient
-);
+TinyGsmClient espClient(modem);
+PubSubClient mqttClient(espClient);
+bool modemInicializado = false;
+bool gprsConectado = false;
 
 
-// ============================================================
 // INTERVALOS
 // ============================================================
 
@@ -373,14 +366,43 @@ void IRAM_ATTR interrupcaoSOS() {
 
 
 // ============================================================
-// CONECTAR WIFI
+// ============================================================
+// CONECTAR GPRS
 // ============================================================
 
-void conectarWiFi() {
- static unsigned long tentativa=0;
- if(WiFi.status()==WL_CONNECTED) return;
- if(tentativa && millis()-tentativa<15000) return;
- tentativa=millis(); WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID,WIFI_SENHA);
+void conectarGPRS() {
+  static unsigned long tentativa = 0;
+  static unsigned long ultimaVerificacao = 0;
+  if (!modemInicializado || (ultimaVerificacao && millis() - ultimaVerificacao < 5000)) return;
+  ultimaVerificacao = millis();
+
+  if (modem.isGprsConnected()) {
+    gprsConectado = true;
+    return;
+  }
+
+  gprsConectado = false;
+  if (mqttClient.connected()) mqttClient.disconnect();
+  if (tentativa && millis() - tentativa < 15000) return;
+  tentativa = millis();
+
+  if (!GK_GPRS_APN[0] || String(GK_GPRS_APN).indexOf("PREENCHER") >= 0) {
+    Serial.println("GPRS: configurar o APN da operadora em config_local.h.");
+    return;
+  }
+
+  if (!modem.isNetworkConnected() && !modem.waitForNetwork(30000L)) {
+    Serial.println("GPRS: rede móvel indisponível ou sem registo.");
+    return;
+  }
+
+  if (modem.gprsConnect(GK_GPRS_APN, GK_GPRS_USER, GK_GPRS_PASSWORD)) {
+    gprsConectado = true;
+    Serial.print("GPRS ligado; IP: ");
+    Serial.println(modem.getLocalIP());
+  } else {
+    Serial.println("GPRS: falha ao activar dados móveis; nova tentativa em 15 s.");
+  }
 }
 
 
@@ -389,321 +411,79 @@ void conectarWiFi() {
 // ============================================================
 
 void conectarMQTT() {
- static unsigned long tentativa=0;
- if(mqttClient.connected() || WiFi.status()!=WL_CONNECTED) return;
- if(tentativa && millis()-tentativa<5000) return;
- tentativa=millis();
- String clientId=String("GK_")+OBJETO_ID+"_"+String((uint32_t)ESP.getEfuseMac(),HEX);
- if(mqttClient.connect(clientId.c_str(),GK_MQTT_USER,GK_MQTT_PASSWORD)) mqttClient.subscribe(MQTT_TOPIC_COMANDO,1);
-}
+  static unsigned long tentativa = 0;
+  if (mqttClient.connected() || !gprsConectado) return;
+  if (tentativa && millis() - tentativa < 5000) return;
+  tentativa = millis();
 
-
-// ============================================================
-// GSM - ATUALIZAR SERIAL
-// ============================================================
-
-void atualizarSerialGSM(
-  unsigned long tempo
-) {
-
-  unsigned long inicio =
-    millis();
-
-  while (
-    millis() -
-    inicio <
-    tempo
-  ) {
-
-    while (
-      sim.available()
-    ) {
-
-      Serial.write(
-        sim.read()
-      );
-
-    }
-
-    while (
-      Serial.available()
-    ) {
-
-      sim.write(
-        Serial.read()
-      );
-
-    }
-
-    delay(5);
-
+  String clientId = String("GK_") + OBJETO_ID + "_" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  if (mqttClient.connect(clientId.c_str(), GK_MQTT_USER, GK_MQTT_PASSWORD)) {
+    mqttClient.subscribe(MQTT_TOPIC_COMANDO, 1);
+    Serial.println("MQTT ligado através de GPRS.");
+  } else {
+    Serial.print("MQTT: falha de ligação, estado ");
+    Serial.println(mqttClient.state());
   }
-
 }
 
 
 // ============================================================
-// INICIALIZAR GSM
+// INICIALIZAR MODEM GSM/GPRS
 // ============================================================
 
 void inicializacaoGSM() {
+  Serial.println("Inicializando SIM800L...");
+  modemInicializado = modem.restart(GK_SIM_PIN);
+  if (!modemInicializado) modemInicializado = modem.init(GK_SIM_PIN);
 
-  Serial.println();
-
-  Serial.println(
-    "===================================="
-  );
-
-  Serial.println(
-    "INICIALIZANDO GSM"
-  );
-
-  Serial.println(
-    "===================================="
-  );
-
-  delay(300);
-
-
-  sim.println(
-    "AT"
-  );
-
-  atualizarSerialGSM(
-    300
-  );
-
-
-  sim.println(
-    "AT+CMGF=1"
-  );
-
-  atualizarSerialGSM(
-    300
-  );
-
-
-  sim.println(
-    "AT+CNMI=1,2,0,0,0"
-  );
-
-  atualizarSerialGSM(
-    300
-  );
-
-  Serial.println(
-    "GSM pronto."
-  );
-
+  if (modemInicializado) {
+    Serial.print("Modem pronto: ");
+    Serial.println(modem.getModemInfo());
+  } else {
+    Serial.println("SIM800L sem resposta; serão feitas novas tentativas.");
+  }
 }
 
 
 // ============================================================
-// ENVIAR SMS
+// ENVIAR SMS PELO MODEM
 // ============================================================
 
-bool enviarSMSModem(
-  const String& mensagem
-) {
-
-  Serial.println();
-
-  Serial.println(
-    "===================================="
-  );
-
-  Serial.println(
-    "ENVIO DE SMS"
-  );
-
-  Serial.println(
-    "===================================="
-  );
-
-
-  sim.println(
-    "AT"
-  );
-
-  atualizarSerialGSM(
-    200
-  );
-
-
-  sim.println(
-    "AT+CMGF=1"
-  );
-
-  atualizarSerialGSM(
-    200
-  );
-
-
-  sim.print(
-    "AT+CMGS=\""
-  );
-
-  sim.print(
-    NUMERO_SMS
-  );
-
-  sim.println(
-    "\""
-  );
-
-
-  unsigned long inicio =
-    millis();
-
-  bool pronto =
-    false;
-
-  while (
-    millis() -
-    inicio <
-    2500
-  ) {
-
-    while (
-      sim.available()
-    ) {
-
-      char c =
-        sim.read();
-
-      Serial.write(
-        c
-      );
-
-      if (
-        c ==
-        '>'
-      ) {
-
-        pronto =
-          true;
-
-        break;
-
-      }
-
-    }
-
-    if (
-      pronto
-    ) {
-
-      break;
-
-    }
-
-    delay(10);
-
-  }
-
-
-  if (
-    !pronto
-  ) {
-
-    Serial.println();
-
-    Serial.println(
-      "GSM nao respondeu ao AT+CMGS."
-    );
-
+bool enviarSMSModem(const String& mensagem) {
+  if (!modemInicializado || !modem.isNetworkConnected()) {
+    Serial.println("SMS não enviado: modem sem registo na rede móvel.");
     return false;
-
   }
 
-
-  sim.print(
-    mensagem
-  );
-
-
-  sim.write(
-    26
-  );
-
-
-  inicio =
-    millis();
-
-  String resposta;
-
-
-  while (
-    millis() -
-    inicio <
-    5000
-  ) {
-
-    while (
-      sim.available()
-    ) {
-
-      char c =
-        sim.read();
-
-      Serial.write(
-        c
-      );
-
-      resposta +=
-        c;
-
-    }
-
-
-    if (
-      resposta.indexOf("+CMGS:") >= 0 && resposta.indexOf("OK") >= 0
-    ) {
-
-      Serial.println();
-
-      Serial.println(
-        "Modem aceitou SMS; entrega ao destinatario nao confirmada."
-      );
-
-      return true;
-
-    }
-
-
-    if (
-      resposta.indexOf(
-        "ERROR"
-      ) >= 0
-    ) {
-
-      Serial.println();
-
-      Serial.println(
-        "Erro no envio do SMS."
-      );
-
-      return false;
-
-    }
-
-    delay(10);
-
+  const bool aceite = modem.sendSMS(NUMERO_SMS, mensagem);
+  if (aceite) {
+    Serial.println("Modem aceitou SMS; entrega ao destinatário não confirmada.");
+  } else {
+    Serial.println("Falha no envio de SMS pelo SIM800L.");
   }
-
-
-  Serial.println();
-
-  Serial.println(
-    "Timeout aguardando SMS."
-  );
-
-  return false;
-
+  return aceite;
 }
 
 
 // ============================================================
+// PROCESSAR FILA DE SMS
+// ============================================================
+
+void processarFilaSMS() {
+  static unsigned long ultimaVerificacao = 0;
+  if (!modemInicializado || uxQueueMessagesWaiting(filaSMS) == 0) return;
+  if (ultimaVerificacao && millis() - ultimaVerificacao < 5000) return;
+  ultimaVerificacao = millis();
+  if (!modem.isNetworkConnected()) return;
+
+  MensagemSMS mensagem = {};
+  if (xQueueReceive(filaSMS, &mensagem, 0) == pdTRUE) {
+    const bool aceite = enviarSMSModem(String(mensagem.texto));
+    Serial.println(aceite ? "SMS: ACEITE PELO MODEM" : "SMS: FALHA/SEM CONFIRMACAO");
+  }
+}
+
+
 // INICIALIZAR GPS
 // ============================================================
 
@@ -1309,7 +1089,6 @@ void setup() {
  }
  aplicarLimites();inicializarGPS();
  sim.begin(9600,SERIAL_8N1,GSM_RX,GSM_TX);
- xTaskCreate(tarefaGSM,"gk-gsm",4096,nullptr,1,nullptr);
  xTaskCreate(tarefaRede,"gk-rede",8192,nullptr,1,nullptr);
  Serial.println("GK: seguranca local activa; GNSS real, sem fallback simulado.");
 }
@@ -1360,25 +1139,64 @@ void aplicarComando(const char* json){
  else if(id.length())confirmar(id,"sos","rejeitado","Fila SMS cheia");
  }
 }
-// GK-03: tarefa MQTT pode aguardar rede sem suspender GNSS, botao ou LED.
-void tarefaRede(void*){
- #if GK_MQTT_TLS
- espClient.setCACert(GK_MQTT_CA);
- configTime(0,0,"pool.ntp.org");
- #endif
- mqttClient.setServer(MQTT_BROKER,MQTT_PORT);mqttClient.setCallback(receberComando);mqttClient.setBufferSize(2048);mqttClient.setSocketTimeout(2);
- MensagemSaida m={};bool pendente=false;
- for(;;){conectarWiFi();conectarMQTT();if(mqttClient.connected()){
- mqttClient.loop();if(!pendente)pendente=xQueueReceive(filaSaida,&m,0)==pdTRUE;
- if(pendente&&!m.ack&&millis()-m.criada>5000){
- JsonDocument antiga;if(!deserializeJson(antiga,m.json)){
- antiga["gpsFix"]=false;antiga["origem"]="INDISPONIVEL";antiga["latitude"]=nullptr;antiga["longitude"]=nullptr;
- antiga["dentroDaArea"]=nullptr;antiga["foraDaArea"]=nullptr;antiga["historicoOffline"]=true;
- serializeJson(antiga,m.json,sizeof(m.json));}
- }
- if(pendente&&mqttClient.publish(m.ack?"rastreamento/confirmacao":MQTT_TOPIC_TELEMETRIA,m.json))pendente=false;
- }vTaskDelay(pdMS_TO_TICKS(10));}
+// A tarefa de comunicação é a única proprietária da UART do SIM800L.
+// GPRS, MQTT e SMS são processados sequencialmente para evitar colisões AT.
+void tarefaRede(void*) {
+  inicializacaoGSM();
+  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+  mqttClient.setCallback(receberComando);
+  mqttClient.setBufferSize(2048);
+  mqttClient.setSocketTimeout(10);
+  mqttClient.setKeepAlive(60);
+
+  MensagemSaida mensagem = {};
+  bool pendente = false;
+
+  for (;;) {
+    if (!modemInicializado) {
+      static unsigned long ultimaInicializacao = 0;
+      if (!ultimaInicializacao || millis() - ultimaInicializacao >= 15000) {
+        ultimaInicializacao = millis();
+        modemInicializado = modem.init(GK_SIM_PIN);
+      }
+    }
+
+    conectarGPRS();
+    conectarMQTT();
+
+    if (mqttClient.connected()) {
+      mqttClient.loop();
+      if (!pendente) pendente = xQueueReceive(filaSaida, &mensagem, 0) == pdTRUE;
+
+      if (pendente && !mensagem.ack && millis() - mensagem.criada > 5000) {
+        JsonDocument antiga;
+        if (!deserializeJson(antiga, mensagem.json)) {
+          antiga["gpsFix"] = false;
+          antiga["origem"] = "INDISPONIVEL";
+          antiga["latitude"] = nullptr;
+          antiga["longitude"] = nullptr;
+          antiga["dentroDaArea"] = nullptr;
+          antiga["foraDaArea"] = nullptr;
+          antiga["historicoOffline"] = true;
+          serializeJson(antiga, mensagem.json, sizeof(mensagem.json));
+        }
+      }
+
+      if (pendente && mqttClient.publish(
+            mensagem.ack ? "rastreamento/confirmacao" : MQTT_TOPIC_TELEMETRIA,
+            mensagem.json)) {
+        pendente = false;
+      }
+    }
+
+    processarFilaSMS();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
 }
-// GK-04: SIM800L continua a enviar SMS; aceitar na fila nao prova entrega.
-bool enviarSMS(const String& mensagem){MensagemSMS m={};mensagem.toCharArray(m.texto,sizeof(m.texto));return xQueueSend(filaSMS,&m,0)==pdTRUE;}
-void tarefaGSM(void*){inicializacaoGSM();MensagemSMS m;for(;;){if(xQueueReceive(filaSMS,&m,portMAX_DELAY)==pdTRUE){bool ok=enviarSMSModem(String(m.texto));Serial.println(ok?"SMS: ACEITE PELO MODEM":"SMS: FALHA/SEM CONFIRMACAO");}}}
+
+// SMS fica na fila até a tarefa proprietária do modem o processar.
+bool enviarSMS(const String& mensagem) {
+  MensagemSMS m = {};
+  mensagem.toCharArray(m.texto, sizeof(m.texto));
+  return xQueueSend(filaSMS, &m, 0) == pdTRUE;
+}
